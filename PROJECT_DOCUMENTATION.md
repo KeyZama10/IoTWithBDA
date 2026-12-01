@@ -1,6 +1,6 @@
 # Smart City Analytics System (IoT & Big Data Analytics) — Technical Documentation
 
-This document explains **how each feature works**, **what tools and libraries implement it**, and **the underlying data science and engineering logic** in [`app.py`](app.py), designed for academic review and faculty viva presentations.
+This document explains **how each feature works**, **what tools and libraries implement it**, and **the underlying data science and engineering logic** in [`app.py`](app.py) and [`.streamlit/config.toml`](.streamlit/config.toml), structured for academic review and faculty viva presentations.
 
 ---
 
@@ -12,176 +12,153 @@ This document explains **how each feature works**, **what tools and libraries im
 flowchart LR
     CSV["CSV Datasets (data/)"] --> Loader["Cached Data Loaders (@st.cache_data)"]
     Loader --> Prep["Preprocessing & Feature Engineering (Pandas / NumPy)"]
-    Prep --> ML["ML Models & Analytics (Scikit-Learn / Pandas)"]
-    ML --> Viz["Visualizations & Metrics (Matplotlib / Seaborn / Streamlit)"]
-    UI["Streamlit Sidebar & Inputs"] --> Prep
-    UI --> ML
+    Prep --> Models["Cached ML Models (@st.cache_resource) & Clustering"]
+    Models --> Viz["Interactive Altair Charts & KPI Cards"]
+    UI["Streamlit Sidebar & Inputs (.streamlit/config.toml)"] --> Prep
+    UI --> Models
 ```
 
 ### Technology Stack Used in `app.py`
 
 | Layer | Library / Tool | Purpose in Implementation |
 | :--- | :--- | :--- |
-| **Web Dashboard & UI** | `streamlit` (`1.50.0`) | Builds the interactive web interface, sidebar navigation, forms/sliders/buttons, metric cards, interactive map (`st.map`), and `@st.cache_data` caching. |
-| **Data Processing** | `pandas` (`2.3.3`), `numpy` (`2.0.2`) | CSV ingestion, missing-value cleanup, datetime parsing, type coercion, random sampling, grouping, and substring filtering. |
-| **Machine Learning** | `scikit-learn` (`1.6.1`) | Train/test splitting (`train_test_split`), supervised regression (`RandomForestRegressor`), unsupervised clustering (`KMeans`), and evaluation (`r2_score`). |
-| **Visualization** | `matplotlib` (`3.9.4`), `seaborn` (`0.13.2`) | Generates horizontal bar charts for waste dropoff analysis and cluster scatter plots with centroid markers for crime hotspots. |
+| **Web Dashboard & Theme** | `streamlit` (`1.50.0`) + `.streamlit/config.toml` | Light theme (`#0F62FE` primary, `#F8FAFC` background), wide layout, bordered KPI metric cards (`st.metric(..., border=True)`), sidebar radio navigation, tabs, and dataset expanders. |
+| **Data Processing** | `pandas` (`2.3.3`), `numpy` (`2.0.2`) | CSV ingestion, anomaly filtering, datetime parsing (`Hour`, `DayOfWeek`, `Year`), numeric coercion, deterministic sampling, grouping, and keyword filtering. |
+| **Machine Learning** | `scikit-learn` (`1.6.1`) | Train/test splitting (`train_test_split`), supervised regression (`RandomForestRegressor`), unsupervised clustering (`KMeans`), and evaluation (`r2_score`, `root_mean_squared_error`). |
+| **Interactive Visualization** | `altair` (`5.5.0`) | Vega-Lite interactive line, area, bar, scatter, and multi-layer centroid charts with hover tooltips and responsive sizing (`use_container_width=True`). |
 | **Runtime Environment** | Python `3.12.13` + `.venv` | Isolated virtual environment matching pinned binary dependencies in `requirements.txt`. |
 
-> **Note on imports & requirements:** `app.py` also imports `RandomForestClassifier`, `LabelEncoder`, and `mean_squared_error` (available for future classification/error-metric extensions), while the active pipeline uses `RandomForestRegressor`, `KMeans`, `train_test_split`, and `r2_score`. `requirements.txt` additionally includes supporting/environment packages (such as `pydeck`, `altair`, `pyarrow`, `folium`, `streamlit-folium`, `psycopg2-binary`) used internally by Streamlit or bundled in the original freeze.
+> **Note on `requirements.txt`:** Additional libraries in `requirements.txt` (`matplotlib`, `seaborn`, `pydeck`, `pyarrow`, `folium`, `streamlit-folium`, `psycopg2-binary`) come from Streamlit's transitive/environment freeze; the upgraded frontend renders all charts natively with `altair` (`5.5.0`) for crisp interactive tooltips and zero Matplotlib font-cache overhead.
 
 ---
 
 ## 2. Core Application Mechanics (`app.py`)
 
-### 2.1 Execution & Caching Logic (`@st.cache_data`)
-- **How Streamlit works:** Every time a user interacts with any widget (changing a module, moving a slider, clicking a button, typing in a text box), Streamlit re-executes `app.py` from top to bottom.
-- **Why caching is critical:** Datasets like `Daily-Waste-Collection-Austin.csv` (~25.8 MB, 229,365 rows) and `Metro_Interstate_Traffic_Volume.csv` (~2.9 MB, 48,204 rows) would be slow to reload from disk on every click.
-- **Implementation:** All five loader functions (`load_traffic_data`, `load_air_data`, `load_waste_data`, `load_energy_data`, `load_crime_data`) are decorated with `@st.cache_data`. On first call, the processed DataFrame is serialized and stored in memory; subsequent calls return the cached copy immediately.
+### 2.1 Two-Level Caching (`@st.cache_data` & `@st.cache_resource`)
+- **Why caching matters in Streamlit:** Every widget change (clicking a button, moving a slider, typing a search query) triggers a full top-to-bottom rerun of `app.py`.
+- **`@st.cache_data` (Data & Clustering Outputs):** All five dataset loaders (`load_traffic_data`, `load_air_data`, `load_waste_data`, `load_energy_data`, `load_crime_data`) and `run_crime_clustering` cache transformed DataFrames so CSV files (such as the 25.8 MB Austin waste dataset) are read and cleaned once.
+- **`@st.cache_resource` (Trained ML Models):** The shared helper `fit_random_forest(...)` trains and caches each Random Forest model in memory keyed by `module_key`, making interactive predictions instantaneous without retraining on every button click.
 
-### 2.2 Path Resolution & Validation
-- `DATA_DIR` is resolved dynamically relative to `app.py` using `os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")`, ensuring the app runs regardless of the working directory from which `streamlit run` is invoked.
-- Each loader calls `check_file(path)` (`os.path.exists(path)`) before reading the CSV and displays a `st.error(...)` banner if a dataset is missing rather than crashing with an unhandled `FileNotFoundError`.
+### 2.2 Path Resolution, Defensive Checks & Warning-Free Inference
+- `DATA_DIR` resolves relative to `os.path.abspath(__file__)`, ensuring the app runs from any working directory.
+- `check_file(path)` checks `os.path.exists(path)` and renders a clean `st.error(...)` banner if a file is missing.
+- All prediction calls pass a named `pd.DataFrame` matching the training columns so `scikit-learn` runs with zero feature-name warnings.
+- `alt.data_transformers.disable_max_rows()` avoids Vega-Lite's 5,000-row cap while spatial scatter plots subsample to 3,000 points for smooth browser rendering.
 
 ### 2.3 Navigation Structure
-- `st.set_page_config(page_title="Smart City Analytics", layout="wide")` configures a wide dashboard layout.
-- `st.sidebar.radio("Select a module:", ...)` routes execution across **6 views**:
-  1. `Overview`
-  2. `Traffic Congestion Prediction`
-  3. `Air Pollution Level Prediction`
-  4. `Waste Route Optimization`
-  5. `Energy Consumption Prediction`
-  6. `Crime Hotspot Detection`
+`main()` dispatches across **6 modules** via `st.sidebar.radio("Navigation", MODULES)`:
+1. `Overview`
+2. `Traffic Congestion Prediction`
+3. `Air Pollution Level Prediction`
+4. `Waste Route Optimization`
+5. `Energy Consumption Prediction`
+6. `Crime Hotspot Detection`
 
 ---
 
-## 3. Dataset Summary
+## 3. Dataset Summary (`118,311` Active Records Analyzed)
 
-| Module | CSV File | Raw Shape | Cleaned / Used Shape | Target / Output |
+| Module | CSV File | Raw Shape | Cleaned / Sampled Records | Model / Analytics Output |
 | :--- | :--- | :--- | :--- | :--- |
-| Traffic Congestion | `data/Metro_Interstate_Traffic_Volume.csv` | `48,204 × 9` | `48,204` rows (`38,563` train / `9,641` test) | `traffic_volume` (vehicles) |
-| Air Pollution (AQI) | `data/air_data.csv` | `500 × 10` | `401` rows after `dropna()` (`320` train / `81` test) | `AQI` |
-| Waste Optimization | `data/Daily-Waste-Collection-Austin.csv` | `229,365 × 8` | `22,936` (10% sample) → `22,933` valid rows | Top Dropoff Sites & Load Weight (lbs) |
-| Energy Consumption | `data/KwhConsumptionBlower78_1.csv` | `1,228 × 5` | `1,182` rows after time parsing & `dropna()` (`945` train / `237` test) | `Consumption` (KWh) |
-| Crime Hotspots | `data/crime_prediction_dataset.csv` | `45,601 × 5` | `10,000` sampled coordinates | Spatial cluster assignments & centroids |
+| Traffic Congestion | `data/Metro_Interstate_Traffic_Volume.csv` | `48,204 × 9` | `48,194` (`38,555` train / `9,639` test) | `traffic_volume` (`R² = 0.9447`, `RMSE = 468.16`) |
+| Air Pollution (AQI) | `data/air_data.csv` | `500 × 10` | `401` (`320` train / `81` test) | `AQI` (`R² = 0.9917`, `RMSE = 9.48`) |
+| Waste Optimization | `data/Daily-Waste-Collection-Austin.csv` | `229,365 × 8` | `22,933` (from 10% sample `22,936`) | Facility Tonnage (`194,862.4` tons) & Yearly Trend |
+| Energy Consumption | `data/KwhConsumptionBlower78_1.csv` | `1,228 × 5` | `1,182` (`945` train / `237` test) | `Consumption` (`R² = 0.2443`, `RMSE = 3.50`) |
+| Crime Hotspots | `data/crime_prediction_dataset.csv` | `45,601 × 5` | `45,601` valid → `10,000` clustered | K-Means Centroids & Hourly Crime Curve |
 
 ---
 
 ## 4. Feature-by-Feature Explanation
 
-### Feature 0: Overview
-- **What it does:** Serves as the landing page (`module == "Overview"`), summarizing the five analytical modules so stakeholders can quickly understand what each dashboard view solves before selecting one from the sidebar.
-- **Implementation:** Static Markdown rendered via `st.markdown(...)`.
+### Feature 0: Overview (`render_overview`)
+- **How It Works:** Aggregates live record counts across all 5 loaders (`118,311` active records), renders 4 top-level KPI cards, plots a horizontal Altair bar chart comparing dataset scale per domain, displays a **Module & Model Directory** table, and shows capability cards for each module.
+- **Logic:** Gives stakeholders an immediate operational summary of data coverage, active models (`3` Random Forest Regressors + `1` K-Means Clusterer), and system readiness before drilling down.
 
 ---
 
-### Feature 1: Traffic Congestion Prediction (`app.py` lines 91–122)
+### Feature 1: Traffic Congestion Prediction (`render_traffic_module`)
 
 #### How It Works
-1. Loads `Metro_Interstate_Traffic_Volume.csv` (`48,204` hourly records) via `load_traffic_data()` and shows the first 5 rows (`df.head()`).
-2. Selects four meteorological input features:
-   - `temp`: Temperature in Kelvin (`K`)
-   - `rain_1h`: Rainfall in the last hour (`mm`)
-   - `snow_1h`: Snowfall in the last hour (`mm`)
-   - `clouds_all`: Cloud cover percentage (`0–100%`)
-3. Replaces any missing feature values with `0` (`df[features].fillna(0)`).
-4. Splits data into **80% training (`38,563` rows)** and **20% testing (`9,641` rows)** using `train_test_split(..., test_size=0.2, random_state=42)`.
-5. Trains a `RandomForestRegressor(n_estimators=50, random_state=42, n_jobs=-1)` on `(X_train, y_train)` to predict `traffic_volume`.
-6. Evaluates generalization on `X_test` using `r2_score` and displays the test $R^2$ score.
-7. Provides 4 interactive controls (`st.number_input` for temperature, rain, snow; `st.slider` for cloud %) and predicts integer vehicle volume when the user clicks **"Predict Traffic"**.
+1. `load_traffic_data()` reads `Metro_Interstate_Traffic_Volume.csv`, parses `date_time` (`%d-%m-%Y %H:%M`) into `Hour` (`0–23`), `DayOfWeek` (`0–6`), and `DayType` (`Weekday` vs. `Weekend`), and filters out `10` sensor dropout rows where `temp <= 200` Kelvin (`0.0 K`), leaving `48,194` valid records. It also converts Kelvin to Celsius (`TempC = temp - 273.15`) for user-friendly inputs.
+2. `fit_random_forest(...)` trains `RandomForestRegressor(n_estimators=50, random_state=42, n_jobs=-1)` on 6 features:
+   `('temp', 'rain_1h', 'snow_1h', 'clouds_all', 'Hour', 'DayOfWeek')`.
+3. Displays 4 KPIs (`48,194` clean records, `3,260 veh` average hourly volume, `Test R² = 0.94`, `Test RMSE = 468 veh`).
+4. Renders two interactive Altair charts:
+   - **Average Hourly Congestion Profile (`Weekday` vs. `Weekend`):** Shows rush-hour commuter peaks on weekdays versus single midday peaks on weekends.
+   - **Model Feature Importance:** Visualizes how `Hour` and `DayOfWeek` dominate weather features.
+5. Provides an interactive predictor (`Temperature (°C)`, `Hour of Day`, `Day of Week`, `Cloud Cover %`, `Rain 1h`, `Snow 1h`), converting °C to Kelvin internally and classifying output into **Light Flow**, **Moderate Traffic**, **Heavy Congestion**, or **Severe Congestion**.
 
 #### Logic Behind Implementation
-- **Why Random Forest Regression?** Traffic flow vs. weather is non-linear (e.g., extreme cold or heavy rain impacts commuters differently than mild weather). Random Forest builds 50 independent decision trees on bootstrap samples (bagging) and averages their continuous predictions:
+- **Why Temporal Feature Engineering Was Critical:** Predicting traffic from weather alone yields near-zero predictive power ($R^2 \approx -0.01$) because weather cannot separate 8 AM rush hour from 3 AM. Extracting `Hour` and `DayOfWeek` from `date_time` lifts test $R^2$ to **`0.9447`** (`RMSE = 468.16` vehicles/hr).
+- **Why Random Forest?** Captures sharp non-linear rush-hour spikes and weekday/weekend interactions across 50 bagged decision trees:
   $$\hat{y}(x) = \frac{1}{B} \sum_{b=1}^{B} T_b(x), \quad B = 50$$
-  Each tree splits nodes to minimize Mean Squared Error (MSE), capturing threshold effects and feature interactions without requiring manual feature scaling.
-- **Parallel Execution (`n_jobs=-1`):** Distributes tree construction across all available CPU cores for faster training on 38k+ rows.
-- **Observed Performance & Technical Limitation (Important for Viva):**
-  - Observed Test $R^2 = -0.01$ (`-0.0102`), RMSE $= 1,998.49$ vehicles.
-  - **Why is $R^2$ slightly negative?** Weather alone cannot distinguish **rush hour (8 AM / 5 PM)** from **3 AM**, or **weekdays** from **weekends/holidays**. Although `date_time` and `holiday` columns exist in the CSV, they are not included in `features`. Adding extracted `hour`, `day_of_week`, and `is_holiday` features would substantially improve accuracy—a key real-world takeaway about feature selection.
 
 ---
 
-### Feature 2: Air Pollution Level Prediction (`app.py` lines 124–153)
+### Feature 2: Air Pollution Level Prediction (`render_air_module`)
 
 #### How It Works
-1. Loads `air_data.csv` (`500` records) and drops rows containing missing values (`df.dropna()`), yielding `401` complete rows.
-2. Uses 9 environmental and sensor features to predict `AQI` (Air Quality Index):
-   - Emission/activity drivers: `TrafficVolume`, `IndustrialOutput`
-   - Meteorological factors: `WindSpeed`, `Temperature`, `Humidity`
-   - Pollutant sensors: `PM2.5`, `PM10`, `NO2`, `CO`
-3. Splits into **80% training (`320` rows)** and **20% testing (`81` rows)** (`random_state=42`).
-4. Trains `RandomForestRegressor(n_estimators=50, random_state=42, n_jobs=-1)` and reports Test $R^2$.
-5. Dynamically renders 9 `st.number_input` fields arranged in a 3-column grid (`cols[i % 3]`), pre-populated with each feature's dataset mean (`float(X[f].mean())`).
-6. On **"Predict AQI"**, computes and displays the predicted AQI to 2 decimal places (`st.metric`).
+1. `load_air_data()` reads `air_data.csv` (`500` records) and drops incomplete rows (`dropna()`), keeping `401` clean multi-sensor records.
+2. Trains a cached `RandomForestRegressor(n_estimators=50, random_state=42, n_jobs=-1)` (`320` train / `81` test) using 9 features:
+   `TrafficVolume`, `IndustrialOutput`, `WindSpeed`, `Temperature`, `Humidity`, `PM2.5`, `PM10`, `NO2`, `CO`.
+3. Displays 4 KPIs (`401` clean samples, `225.6` mean AQI, `Test R² = 0.99`, `Test RMSE = 9.48 AQI`).
+4. Renders two interactive Altair charts:
+   - **Actual vs. Predicted AQI (Test Set):** Scatter plot layered with a dashed $y = x$ reference line illustrating tight alignment around actual AQI.
+   - **Model Feature Importance:** Ranks the relative contribution of each pollutant and meteorological variable.
+5. Renders a 3-column bounded predictor (`Humidity` capped `0–100%`, non-negative concentrations) and classifies the predicted AQI into standard **EPA Health Categories** (`Good`, `Moderate`, `Unhealthy for Sensitive Groups`, `Unhealthy`, `Very Unhealthy`, `Hazardous`).
 
 #### Logic Behind Implementation
-- **Multi-Sensor Fusion:** Combines physical pollutant measurements (`PM2.5`, `PM10`, `NO2`, `CO`) with dispersion factors (`WindSpeed`, `Temperature`, `Humidity`) and urban activity proxies (`TrafficVolume`, `IndustrialOutput`).
-- **Why Random Forest works well here:** Standard AQI formulas use piecewise-linear breakpoints across dominant pollutants (`max` over pollutant sub-indices). Decision tree ensembles naturally approximate piecewise thresholds and non-linear interactions (e.g., high industrial output + low wind speed trapping particulates).
-- **Observed Performance:**
-  - Observed Test $R^2 = 0.99$ (`0.9917`), RMSE $= 9.48$ AQI units—demonstrating high predictive fidelity because the underlying pollutant concentrations directly determine AQI.
+- **Multi-Sensor Fusion & Piecewise Thresholds:** Standard AQI combines pollutant breakpoints (`PM2.5`, `PM10`, `NO2`, `CO`) with atmospheric dispersion (`WindSpeed`, `Temperature`, `Humidity`) and emission drivers (`TrafficVolume`, `IndustrialOutput`). Tree ensembles approximate these non-linear breakpoint rules accurately, achieving **`R² = 0.9917`**.
 
 ---
 
-### Feature 3: Waste Route Optimization (`app.py` lines 155–198)
+### Feature 3: Waste Route Optimization (`render_waste_module`)
 
 #### How It Works
-1. Loads `Daily-Waste-Collection-Austin.csv` using `df.sample(frac=0.1, random_state=42)`:
-   - Raw dataset has `229,365` rows; taking a deterministic 10% sample (`22,936` rows) prevents memory overhead and keeps chart rendering responsive.
-2. Cleans load weights with `pd.to_numeric(df['Load Weight'], errors='coerce')` (converting invalid non-numeric entries to `NaN`) and drops rows missing `Load Weight` or `Dropoff Site`, leaving `22,933` valid records across `6` distinct dropoff sites.
-3. Aggregates total collected waste weight per facility:
-   `df_clean.groupby('Dropoff Site')['Load Weight'].sum().sort_values(ascending=False).head(10)`
-4. Plots a horizontal Seaborn bar chart (`sns.barplot(..., palette='viridis')`) ranking the top dropoff sites by cumulative load weight.
-5. Provides a live search input (`st.text_input`) where operators enter a site/area keyword:
-   - Performs case-insensitive substring matching (`str.contains(search_site, case=False, na=False)`).
-   - If matched (e.g., searching `"TDS"` yields `389,440,524.00 lbs` across matching TDS facilities), displays total weight via `st.metric` and presents a structured dispatch/dumping protocol for the top matching site.
-   - If unmatched, renders a `st.warning` alert.
+1. `load_waste_data()` loads a reproducible **10% random sample** (`22,936` of `229,365` rows, `random_state=42`) from `Daily-Waste-Collection-Austin.csv`, coerces `Load Weight` to numeric (`22,933` valid rows), parses `Report Date` into `Year` (`2005–2019`), and converts pounds to US short tons (`Load Tons = Load Weight / 2000.0`).
+2. Aggregates facility totals across the `6` dropoff sites (`TotalLbs`, `TotalTons`, `Hauls`) and shows 4 KPIs (`22,933` sampled hauls, `194,862` tons, `6` facilities, and top site share for `TDS LANDFILL`).
+3. Renders two interactive Altair charts:
+   - **Top Dropoff Sites by Cumulative Load Weight (Short Tons)** with hover tooltips for Tons, lbs, and Haul Count.
+   - **Annual Collection Volume Trend (`2005–2019`)** as a gradient area chart.
+4. Provides both a **keyword search box** (`str.contains(..., case=False, na=False, regex=False)`) and a **facility dropdown selector**, returning matching `lbs`, equivalent `Tons`, haul count, average load per haul, and a structured dispatch checklist for the top matching site.
 
 #### Logic Behind Implementation
-- **Big Data Aggregation & Sampling:** Demonstrates how large municipal logs (`229k+` events) can be summarized using split-apply-combine (`groupby` + `sum`) and representative random sampling (`random_state=42` for reproducibility) to identify heavy-load bottlenecks (`TDS LANDFILL` accounts for ~388.2M lbs in the 10% sample alone).
-- **Design Note (Descriptive vs. Algorithmic Routing):** This module performs **demand-prioritized analytical ranking and rule-based dispatch guidance** rather than a graph shortest-path / Vehicle Routing Problem (VRP) solver. In production, these high-demand site totals would feed into a geospatial routing engine (e.g., OSRM or OR-Tools) to assign truck capacities dynamically.
+- **Big Data Sampling & Aggregation:** Sampling 10% keeps dashboard latency sub-second while preserving facility volume proportions (`TDS LANDFILL` dominates municipal tonnage). Converting raw `lbs` to Short Tons prevents unreadable scientific notation (`3.88e8`) on chart axes.
+- **Descriptive Ranking vs. VRP:** Ranks high-demand facilities and surfaces dispatch guidance; future integration with road-graph solvers (e.g., OR-Tools/OSRM) can build dynamic vehicle routes on top of these demand weights.
 
 ---
 
-### Feature 4: Energy Consumption Prediction (`app.py` lines 200–228)
+### Feature 4: Energy Consumption Prediction (`render_energy_module`)
 
 #### How It Works
-1. Loads `KwhConsumptionBlower78_1.csv` (`1,228` IoT smart-meter readings from an industrial blower).
-2. **Feature Engineering (`load_energy_data()`):**
-   - Parses `TxnTime` strings (`HH:MM:SS`) with `pd.to_datetime(..., format='%H:%M:%S', errors='coerce')`.
-   - Extracts integer hour of day (`df['Hour'] = df['TxnTime'].dt.hour`, `0–23`).
-   - Drops malformed/missing rows (`dropna(subset=['TxnTime', 'Temperature', 'Consumption'])`), keeping `1,182` clean records.
-3. Uses `['Temperature', 'Hour']` as inputs and `Consumption` (KWh) as the target.
-4. Splits 80/20 (`945` train / `237` test, `random_state=42`) and trains `RandomForestRegressor(n_estimators=50, random_state=42)`.
-5. Lets the user adjust `Temperature (°C)` and `Time of Day (Hour)` (`0–23` slider) and click **"Predict Consumption"** to forecast energy demand in KWh (`4` decimal places).
+1. `load_energy_data()` reads `KwhConsumptionBlower78_1.csv` (`1,228` rows), parses `TxnDate` (`%d-%b-%y`) and `TxnTime` (`%H:%M:%S`), derives `Hour`, `DayOfWeek`, and `DayType` (`Weekday` vs. `Weekend`), and drops `46` rows missing `Temperature`, leaving `1,182` clean smart-meter readings (`2022-01-01` to `2022-01-20`).
+2. Trains a cached `RandomForestRegressor(n_estimators=100, random_state=42)` on `('Temperature', 'Hour', 'DayOfWeek')` (`945` train / `237` test).
+3. Displays 4 KPIs (`1,182` readings, `3.43 KWh` mean consumption, `Test R² = 0.24`, `Test RMSE = 3.50 KWh`).
+4. Renders two interactive Altair charts:
+   - **Average Energy Consumption by Hour of Day (`0–23h`)** showing diurnal load shifts.
+   - **Temperature vs. Energy Consumption** scatter plot colored by `Weekday` vs. `Weekend`.
+5. Lets users adjust `Temperature (°C)`, `Hour`, and `Day of Week`, displaying predicted `KWh` alongside the signed delta relative to the `3.43 KWh` dataset mean.
 
 #### Logic Behind Implementation
-- **Temporal Feature Extraction:** Raw timestamps (`16:55:52`) cannot be consumed directly by tree models. Extracting `Hour` converts time strings into an ordinal feature capturing diurnal operational cycles (shift changes, daytime vs. nighttime ambient conditions).
-- **Observed Performance & Technical Limitation:**
-  - Observed Test $R^2 = 0.04$ (`0.0436`), RMSE $= 3.9378$ KWh.
-  - **Why is $R^2$ low?** Industrial blower electricity usage is heavily governed by **operational duty cycle, batch/process load, day of week (`TxnDate`), and previous-hour consumption (autocorrelation)** rather than temperature and hour alone. `TxnDate` is present in the CSV and could be leveraged to extract weekday/seasonality or time-series lag features in future iterations.
+- **Adding `DayOfWeek` Signal:** Incorporating `DayOfWeek` from `TxnDate` raised test $R^2$ from `0.0436` (hour + temperature only) to **`0.2443`**. Remaining unexplained variance reflects industrial equipment duty cycles and lagged load inertia not present in instantaneous ambient readings alone.
 
 ---
 
-### Feature 5: Crime Hotspot Detection (`app.py` lines 230–264)
+### Feature 5: Crime Hotspot Detection (`render_crime_module`)
 
 #### How It Works
-1. Loads `crime_prediction_dataset.csv` (`45,601` incident records).
-2. Extracts `['masked_longitude', 'masked_latitude']` and drops missing coordinates (`45,601` valid rows).
-3. Takes up to `10,000` points (`coords.sample(n=min(10000, len(coords)), random_state=42)`) to keep clustering and map rendering smooth.
-4. Lets the user choose $k$ (`num_clusters`, slider from `2` to `20`, default `5`).
-5. Runs unsupervised **K-Means clustering**:
-   `KMeans(n_clusters=num_clusters, random_state=42, n_init='auto')`
-6. Assigns each sampled incident to a cluster (`df_sampled['Cluster'] = kmeans.labels_`) and extracts cluster centroids (`kmeans.cluster_centers_`).
-7. Renders two visualizations:
-   - **Cluster Scatter Plot (`Matplotlib` + `Seaborn`):** Colors incidents by cluster (`palette='tab10'`) and overlays red `'X'` markers (`s=200`) at centroid locations representing patrol hotspot centers.
-   - **Interactive Map (`st.map`):** Renames `masked_latitude` → `latitude` and `masked_longitude` → `longitude` so Streamlit's Deck.gl map component plots spatial density interactively.
+1. `load_crime_data()` loads `crime_prediction_dataset.csv` (`45,601` valid records).
+2. A slider lets users adjust $k$ (`2` to `20`, default `5`). `run_crime_clustering(...)` samples `10,000` records (`random_state=42`) and runs `KMeans(n_clusters=k, random_state=42, n_init='auto')` over `(masked_longitude, masked_latitude)`.
+3. Displays 4 KPIs (`45,601` total incidents, `10,000` clustered sample, Largest Hotspot count, and Cluster Inertia `106.66` at `k = 5`).
+4. Renders:
+   - **Interactive Spatial Cluster & Patrol Centroid Plot (Altair):** Plots up to `3,000` sampled incidents colored by cluster layered with bold red diamond markers (`Hotspot 1..k`) at K-Means centroids, supporting pan/zoom and hover tooltips.
+   - **Two Interactive Tabs:** **Incidents per Hotspot** bar chart and **Hourly Pattern (`0–24h`)** histogram binned from `time_of_crime`.
+   - **Patrol Centroid Summary Table:** Hotspot ID, Sampled Incidents, Share (%), Mean Hour of Occurrence, and Normalized Centroid `(Lon, Lat)`.
 
 #### Logic Behind Implementation
-- **Unsupervised Learning (No Target Labels Needed):** Unlike the regression modules, hotspot detection has no predefined "hotspot" label. K-Means partitions spatial coordinates into $k$ Voronoi regions by minimizing **within-cluster sum of squared Euclidean distances (inertia)**:
+- **Unsupervised Spatial Partitioning:** K-Means minimizes within-cluster sum of squared Euclidean distances (inertia):
   $$\min_{\{C_1, \dots, C_k\}} \sum_{j=1}^{k} \sum_{x \in C_j} \| x - \mu_j \|_2^2$$
-  At default $k = 5$, observed inertia is `106.6614`.
-- **Initialization (`n_init='auto'`):** Uses Scikit-Learn's `k-means++` smart centroid initialization to avoid poor local minima and converge faster.
-- **Privacy-Preserving Coordinate Masking (Important Observation):** In `crime_prediction_dataset.csv`, `masked_longitude` and `masked_latitude` are normalized/anonymized values in `[0, 1]` (e.g., `(0.4389, 0.4593)`). Consequently, `st.map` plots them near `(0°, 0°)` rather than real street coordinates. In a real municipal deployment, unmasked GPS coordinates or an inverse projection would align hotspots directly with city neighborhoods, and `day_of_crime` / `time_of_crime` (already in the dataset) could enable spatio-temporal patrol scheduling.
+- **Why Normalized Grid Plotting Replaces a World Map:** Source coordinates (`masked_longitude`, `masked_latitude`) are privacy-anonymized values in `[0, 1]`. Plotting them in normalized `[0, 1]` grid space with interactive zoom and explicit centroid coordinates accurately represents spatial density rather than placing markers at `(0°N, 0°E)` in the Atlantic Ocean.
 
 ---
 
@@ -189,12 +166,11 @@ flowchart LR
 
 | Likely Faculty Question | Concise Technical Answer |
 | :--- | :--- |
-| **How does this relate to IoT and Big Data Analytics (BDA)?** | It ingests multi-domain urban telemetry—air quality sensors (`PM2.5`, `NO2`, `CO`), industrial smart meters (`KwhConsumptionBlower78_1`), traffic counters, municipal fleet logs (`229k+` rows), and geospatial incident logs (`45k+` rows)—and applies scalable preprocessing, sampling, supervised ML, and unsupervised clustering in one unified decision dashboard. |
-| **Why did you use Random Forest instead of Linear Regression?** | Sensor and urban data exhibit non-linear thresholds and variable interactions (e.g., wind dispersion vs. pollutant buildup). Random Forest handles non-linearity, mixed feature scales (Kelvin vs. percentages vs. ppm), and outliers without requiring normalization. |
-| **Why are the Traffic ($R^2 = -0.01$) and Energy ($R^2 = 0.04$) scores low while Air Quality is $0.99$?** | Air Quality has direct physical predictors (`PM2.5`, `PM10`, `NO2`, `CO`) that define AQI. Traffic and Blower Energy only use weather/hour features in the current script; omitting `date_time` rush-hour/weekday signals (Traffic) and `TxnDate`/operational load/lags (Energy) limits variance explained. |
-| **Why use `df.sample(...)` in Waste and Crime modules?** | Downsampling `229,365` waste rows to `10%` (`22,936`) and `45,601` crime coordinates to `10,000` with fixed `random_state=42` keeps memory usage low and UI rendering sub-second while preserving distributional fidelity. |
-| **Why does K-Means use `random_state=42` and `n_init='auto'`?** | `random_state=42` guarantees reproducible hotspot clusters across reruns, and `n_init='auto'` defaults to `k-means++` initialization for stable convergence. |
-| **What future improvements can be added?** | (1) Extract `hour`, `dayofweek`, and `holiday` encoding for Traffic; (2) add `TxnDate` calendar + lag features for Energy; (3) cache trained models with `@st.cache_resource` so models aren't retrained on button clicks; (4) pass DataFrames (with column names) to `model.predict()` to avoid Scikit-Learn feature-name warnings; (5) add real VRP/shortest-path routing (e.g., OSRM/OR-Tools) for Waste Management. |
+| **How does this align with IoT and Big Data Analytics (BDA)?** | It unifies heterogeneous urban telemetry—air sensors (`PM2.5`, `NO2`, `CO`), industrial smart meters (`KWh`), hourly highway counters (`48k+`), municipal collection logs (`229k+`), and geospatial incident feeds (`45k+`)—using reproducible sampling, temporal feature extraction, supervised Random Forests, and unsupervised K-Means clustering. |
+| **Why did Traffic $R^2$ jump from `-0.01` to `0.94`?** | Weather alone cannot distinguish rush hour from midnight. Parsing `Hour` and `DayOfWeek` from `date_time` and filtering `10` faulty `0 K` sensor readings enabled Random Forest to learn commuter peak patterns (`R² = 0.9447`). |
+| **Why are Air Quality ($0.99$) and Energy ($0.24$) different in $R^2$?** | AQI is physically derived from pollutant readings (`PM2.5`, `PM10`, `NO2`, `CO`) included as inputs, whereas industrial blower kWh depends on operational process load/lagged states beyond ambient temperature, hour, and weekday. |
+| **Why use `@st.cache_data` and `@st.cache_resource`?** | Streamlit reruns the script on every widget interaction. `@st.cache_data` caches cleaned DataFrames/clusters while `@st.cache_resource` keeps trained Random Forests in memory, eliminating retraining delays and keeping interactions instantaneous. |
+| **Why plot Crime hotspots on a normalized `[0, 1]` grid instead of a geographic map?** | The dataset masks coordinates into `[0, 1]` for privacy; rendering them on a geographic tile map places points in the ocean at `(0°, 0°)`, whereas an interactive Altair `[0, 1]` coordinate plot with red centroid diamonds preserves true spatial cluster geometry. |
 
 ---
 
